@@ -88,6 +88,9 @@ done
 case "$picker_limit" in ''|*[!0-9]*) echo "--limit must be a non-negative integer" >&2; exit 2;; esac
 [ "$picker_json" = 0 ] || [ "$picker_print" = 1 ] || { echo '--json requires --print' >&2; exit 2; }
 
+# The persisted snapshot is keyed by the same variant the refresh will assemble.
+variant_key=$(printf '%s|%s|%s' "$scope_value" "$picker_limit" "$picker_archived" | cksum | awk '{print $1}')
+
 shell_quote() {
   # Quotes fixed command arguments embedded in fzf's shell action strings.
   # Selection data never crosses this boundary; fzf supplies {q}/{2} safely.
@@ -109,6 +112,8 @@ export SESH_LIST="$SCRIPT_DIR/sesh-list.sh"
 # filter need this picker's directory and flags too, so merge them up front.
 "$SCRIPT_DIR/sesh-refresh-worker.sh" init --state-dir "$state_dir" --scope "$scope_value" --limit "$picker_limit"
 "$SESH_JQ" -c --arg cwd "$PWD" --argjson archived "$picker_archived" '.cwd = $cwd | .archived = $archived' "$state_dir/settings.json" > "$state_dir/settings.tmp" && mv "$state_dir/settings.tmp" "$state_dir/settings.json"
+# Render the last good snapshot for this variant before the first scan lands.
+"$SCRIPT_DIR/sesh-list.sh" --seed --state-dir "$state_dir" --variant "$variant_key" >/dev/null 2>&1 || true
 "$SCRIPT_DIR/sesh-refresh-worker.sh" worker --state-dir "$state_dir" &
 worker_pid=$!
 cleanup() {
@@ -133,14 +138,15 @@ toggle_reload_cmd="$q_worker render --state-dir $q_state --query {q}"
 header_cmd="$q_list --header --state-dir $q_state"
 preview_cmd="if [ -f $q_state/help ]; then $q_shortcuts; else $q_preview $q_state {2}; fi"
 help_bind="?:transform:[ -z {q} ] && ( [ -f $q_state/help ] && rm -f $q_state/help && echo hide-preview || ( : > $q_state/help && echo show-preview+refresh-preview ) ) || echo 'put(?)'"
-# A scope toggle rebuilds the snapshot — scope is applied at assembly, not at
-# render — so it costs a full scan. The lock budget must exceed one (~13s on an
-# 8k-session history) or the toggle aborts and leaves the header, the count and
-# the list disagreeing.
+# A scope toggle assembles a new variant (scope is applied at assembly, not at
+# render). The incremental builder reads only that variant's cache files and
+# patches from the manifest, so the wait is short; the lock budget stays generous
+# for a cold history.
 toggle_cmd="$q_list --toggle-scope --wait-lock 60 --state-dir $q_state >/dev/null"
 delete_cmd="$q_delete $q_state {2}"
 pin_session_cmd="$q_pins toggle-session {2}"
 pin_directory_cmd="$q_pins toggle-directory {5}"
+poll_cmd="$q_list --poll --state-dir $q_state --selected-id={6}"
 
 query="$picker_query"
 while :; do
@@ -157,7 +163,7 @@ while :; do
     --bind="ctrl-s:execute-silent($pin_session_cmd)+reload($cache_cmd)" \
     --bind="ctrl-d:execute-silent($pin_directory_cmd)+reload($cache_cmd)" \
     --bind="change:reload:$cache_cmd" \
-    --bind="start,every(3):transform-header($header_cmd)+reload-sync:$cache_cmd")
+    --bind="start,every(3):transform-header($header_cmd)+transform($poll_cmd)")
 status=$?
 set -e
 case "$status" in 0) ;; 1|130) exit 0;; *) echo "sesh: picker failed ($status)" >&2; exit "$status";; esac
@@ -187,7 +193,11 @@ fi
 if [ "$picker_print" = 0 ] && [ "$(cat "$state_dir/status" 2>/dev/null || true)" != fresh ]; then
   printf 'sesh: refreshing session state…' >&2
   poll_target=$("$SCRIPT_DIR/sesh-refresh-worker.sh" request --state-dir "$state_dir")
-  if ! "$SCRIPT_DIR/sesh-refresh-worker.sh" wait --state-dir "$state_dir" --target "$poll_target" --timeout 60; then
+  # A seeded snapshot is validated incrementally (tens of milliseconds); only a
+  # cold picker has to wait out a full first build.
+  wait_budget=60
+  [ -f "$state_dir/seeded" ] && wait_budget=10
+  if ! "$SCRIPT_DIR/sesh-refresh-worker.sh" wait --state-dir "$state_dir" --target "$poll_target" --timeout "$wait_budget"; then
     printf '\r\033[K' >&2
     echo 'sesh: session state unavailable; selection cancelled, retry after refresh' >&2
     continue

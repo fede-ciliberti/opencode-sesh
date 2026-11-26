@@ -104,63 +104,81 @@ case "$MODE" in
     trap cleanup EXIT
     trap 'exit 130' HUP INT TERM
     atomic_text "$STATE_DIR/worker.pid" "$$"
-    expedited=0
+    # Requests are served immediately; the database file is revalidated only
+    # when it actually changed, at most once every REVALIDATE_SECONDS. A busy
+    # second terminal must not turn an idle picker into a poller.
+    REVALIDATE_SECONDS=10
+    last_scan=0
+    last_sig=''
+    db_path=''
+    if [ -n "${SESH_DB:-}" ]; then
+      db_path=$SESH_DB
+    else
+      db_path="${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db"
+      if [ ! -f "$db_path" ]; then
+        db_path=$("${SESH_OPENCODE:-opencode}" debug paths 2>/dev/null | awk '$1 == "db" { sub(/^db[ \t]+/, ""); print; exit }' || true)
+      fi
+    fi
+    file_signature() {
+      [ -n "$1" ] && [ -f "$1" ] || return 0
+      stat -c '%y:%s' "$1" 2>/dev/null || stat -f '%Fm:%z' "$1" 2>/dev/null || true
+    }
     while :; do
-      # Capture the request before the scan. A request arriving during it is
-      # deliberately served by the next scan, never mistaken for this one.
       serving=$(request_number)
       case "$serving" in ''|*[!0-9]*) serving=0;; esac
-      set -m
-      # The scan reports its outcome through $STATE_DIR/status, which the picker
-      # header shows; its stderr would land on the terminal mid-interaction. A
-      # deferred scan (another action, such as the Ctrl-G scope toggle, holds the
-      # refresh lock) is expected and retried, not something to show the user.
-      "$LIST" --refresh --wait-lock 3 --state-dir "$STATE_DIR" >/dev/null 2>&1 &
-      scan_pid=$!
-      set +m
-      atomic_text "$STATE_DIR/worker-scan.pid" "$scan_pid"
-      scan_rc=0
-      wait "$scan_pid" || scan_rc=$?
-      if [ "$scan_rc" = 0 ]; then
-        atomic_text "$STATE_DIR/worker-complete" "$serving"
-      else
-        # Nothing was published, so no waiting dispatcher can be satisfied by a
-        # later scan either: answer every outstanding request now.  Discredit the
-        # previous "fresh" marker FIRST -- a reader that sees the advanced
-        # counter must never still see the old status -- and only release the
-        # counter once that stale marker is actually on disk.
-        if [ "$scan_rc" = 75 ]; then
-          scan_status='stale: refresh deferred; another action holds the refresh lock'
-        else
-          scan_status='stale: refresh worker scan failed'
-        fi
-        answered=$(request_number)
-        case "$answered" in ''|*[!0-9]*) answered=$serving;; esac
-        [ "$answered" -ge "$serving" ] || answered=$serving
-        if atomic_text "$STATE_DIR/status" "$scan_status"; then
-          atomic_text "$STATE_DIR/worker-complete" "$answered"
-        fi
+      complete=$(cat "$STATE_DIR/worker-complete" 2>/dev/null || printf 0)
+      case "$complete" in ''|*[!0-9]*) complete=0;; esac
+      now=$SECONDS
+      sig=$(file_signature "$db_path")
+      scan=0
+      if [ "$serving" -gt "$complete" ]; then
+        scan=1
+      elif [ -n "$sig" ] && [ "$sig" != "$last_sig" ] && [ $((now - last_scan)) -ge "$REVALIDATE_SECONDS" ]; then
+        scan=1
       fi
-      scan_pid=''
-      rm -f "$STATE_DIR/worker-scan.pid"
-      # A request that arrived during the scan just missed it, and making it
-      # wait out the idle sleep first costs (rest of that scan) + 3 + (a full
-      # scan) -- past the dispatcher's 12s budget on a cold history, where a
-      # scan alone measures ~4.6s.  Serve it immediately instead.
-      #
-      # Bounded twice over, so this cannot become a busy loop: the next scan
-      # answers the request whether it succeeds or fails, and each request
-      # number can skip the sleep only once, so a request that somehow stays
-      # outstanding (an unwritable status, say) still falls back to the sleep.
-      pending=$(request_number)
-      case "$pending" in ''|*[!0-9]*) pending=0;; esac
-      served=$(cat "$STATE_DIR/worker-complete" 2>/dev/null || printf 0)
-      case "$served" in ''|*[!0-9]*) served=0;; esac
-      if [ "$pending" -gt "$served" ] && [ "$pending" != "$expedited" ]; then
-        expedited=$pending
+      if [ "$scan" = 1 ]; then
+        # Capture the request before the scan. A request arriving during it is
+        # deliberately served by the next scan, never mistaken for this one.
+        serving=$(request_number)
+        case "$serving" in ''|*[!0-9]*) serving=0;; esac
+        last_sig=$sig
+        last_scan=$now
+        set -m
+        # The scan reports its outcome through $STATE_DIR/status, which the picker
+        # header shows; its stderr would land on the terminal mid-interaction. A
+        # deferred scan (another action, such as the Ctrl-G scope toggle, holds the
+        # refresh lock) is expected and retried, not something to show the user.
+        "$LIST" --refresh --wait-lock 3 --state-dir "$STATE_DIR" >/dev/null 2>&1 &
+        scan_pid=$!
+        set +m
+        atomic_text "$STATE_DIR/worker-scan.pid" "$scan_pid"
+        scan_rc=0
+        wait "$scan_pid" || scan_rc=$?
+        if [ "$scan_rc" = 0 ]; then
+          atomic_text "$STATE_DIR/worker-complete" "$serving"
+        else
+          # Nothing was published, so no waiting dispatcher can be satisfied by a
+          # later scan either: answer every outstanding request now.  Discredit the
+          # previous "fresh" marker FIRST -- a reader that sees the advanced
+          # counter must never still see the old status -- and only release the
+          # counter once that stale marker is actually on disk.
+          if [ "$scan_rc" = 75 ]; then
+            scan_status='stale: refresh deferred; another action holds the refresh lock'
+          else
+            scan_status='stale: refresh worker scan failed'
+          fi
+          answered=$(request_number)
+          case "$answered" in ''|*[!0-9]*) answered=$serving;; esac
+          [ "$answered" -ge "$serving" ] || answered=$serving
+          if atomic_text "$STATE_DIR/status" "$scan_status"; then
+            atomic_text "$STATE_DIR/worker-complete" "$answered"
+          fi
+        fi
+        scan_pid=''
+        rm -f "$STATE_DIR/worker-scan.pid"
         continue
       fi
-      sleep 3 &
+      sleep 1 &
       sleep_pid=$!
       atomic_text "$STATE_DIR/worker-sleep.pid" "$sleep_pid"
       wait "$sleep_pid" || true

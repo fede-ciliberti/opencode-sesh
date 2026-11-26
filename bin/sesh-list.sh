@@ -7,6 +7,7 @@
 # Every row, including headers/notices, requires a unique nonempty trackingId.
 set -euo pipefail
 umask 077
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 LIMIT=0
 LIMIT_SET=0
@@ -17,14 +18,17 @@ WAIT_LOCK=0
 TOGGLE_SCOPE=0
 INCLUDE_ARCHIVED=0
 ARCHIVED_SET=0
+SEED=0
+POLL=0
+VARIANT=''
 STATE_DIR=''
 QUERY=''
 SELECTED_ID=''
 SCOPE_CWD=''
-usage() { echo "usage: ${0##*/} [--refresh] [--header] [--wait-lock SECONDS] --state-dir DIR [--cwd] [--limit N] [--archived] [--toggle-scope] [--query TEXT]" >&2; }
+usage() { echo "usage: ${0##*/} [--refresh] [--header] [--seed --variant KEY] [--poll] [--wait-lock SECONDS] --state-dir DIR [--cwd] [--limit N] [--archived] [--toggle-scope] [--query TEXT]" >&2; }
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --wait-lock|--state-dir|--limit|--query|--selected-id)
+    --wait-lock|--state-dir|--limit|--query|--selected-id|--variant)
       [ "$#" -ge 2 ] || { echo "$1 requires an argument" >&2; exit 2; } ;;
   esac
   case "$1" in
@@ -38,6 +42,10 @@ while [ "$#" -gt 0 ]; do
     --toggle-scope) TOGGLE_SCOPE=1 ;;
     --query) QUERY=${2:-}; shift ;;
     --selected-id) SELECTED_ID=${2:-}; shift ;;
+    --selected-id=*) SELECTED_ID=${1#--selected-id=} ;;
+    --seed) SEED=1 ;;
+    --poll) POLL=1 ;;
+    --variant) VARIANT=${2:-}; shift ;;
     --help) usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage; exit 2 ;;
   esac
@@ -55,6 +63,7 @@ JQ_BIN=${SESH_JQ:-jq}
 OPENCODE_BIN=${SESH_OPENCODE:-opencode}
 CACHE_DIR=${SESH_CACHE_DIR:-"${XDG_CACHE_HOME:-"$HOME/.cache"}/sesh"}
 EXTRACTIONS="$CACHE_DIR/extractions"
+INDEX_DIR="$CACHE_DIR/index"
 
 # The picker shows ALL sessions across every directory by default; --cwd (or
 # the Ctrl-G toggle) narrows to one. Scope and limit apply at assembly time,
@@ -236,6 +245,7 @@ refresh() {
   private_dir "$STATE_DIR"
   private_dir "$CACHE_DIR"
   private_dir "$EXTRACTIONS"
+  private_dir "$INDEX_DIR"
   # Migrate warm caches too, including temporary files left by older versions.
   # Do not follow symlinks or chmod unrelated files outside our extraction store.
   # SIGKILL orphans stay: the cache is shared, but refresh locks are picker-local,
@@ -244,12 +254,10 @@ refresh() {
   if [ "${SESH_LOCK_HELD:-}" != "$STATE_DIR" ]; then
     if [ "$WAIT_LOCK" -gt 0 ]; then acquire_lock_wait || return $?; else acquire_lock || { lock_error; return 75; }; fi
   fi
-  refresh_scratch=''
-  refresh_cache_tmp=''
   if [ "${SESH_LOCK_HELD:-}" = "$STATE_DIR" ]; then
-    trap '[ -z "$refresh_cache_tmp" ] || rm -f "$refresh_cache_tmp"; [ -z "$refresh_scratch" ] || rm -rf "$refresh_scratch"' EXIT
+    trap 'true' EXIT
   else
-    trap '[ -z "$refresh_cache_tmp" ] || rm -f "$refresh_cache_tmp"; [ -z "$refresh_scratch" ] || rm -rf "$refresh_scratch"; release_lock' EXIT
+    trap 'release_lock' EXIT
   fi
   trap 'exit 130' HUP INT TERM
   # Persist the effective scope (after any toggle) so renders and workers agree.
@@ -268,155 +276,52 @@ refresh() {
     if [ -f "$SNAPSHOT" ]; then set_status 'stale: sqlite3 is not available; showing last good snapshot'; else set_status 'unavailable: sqlite3 is not available'; fi
     return 1
   fi
-  local scratch sessions parts cache_records cache_state historical needs_extract out
-  scratch=$(mktemp -d "$STATE_DIR/.refresh.XXXXXX")
-  refresh_scratch=$scratch
-  sessions="$scratch/sessions.json"; parts="$scratch/parts.json"
-  cache_records="$scratch/caches.json"; cache_state="$scratch/cache-state.json"
-  historical="$scratch/historical.jsonl"; needs_extract="$scratch/needs-extract.json"
-  out="$scratch/snapshot.jsonl"
-
-  db_json "SELECT id, directory, title, time_created, time_updated, COALESCE(time_archived, 0) AS archived, COALESCE(parent_id, '') AS parent FROM session_v2 ORDER BY time_updated DESC;" > "$sessions" 2>/dev/null || {
-    if [ -f "$SNAPSHOT" ]; then set_status 'stale: opencode database query failed; showing last good snapshot'; else set_status 'unavailable: opencode database query failed'; fi
-    return 1
-  }
-  # sqlite3 emits no bytes for zero rows. Publish an empty snapshot so removal
-  # of the final session also produces the non-actionable selection notice.
-  [ -s "$sessions" ] || printf '[]\n' > "$sessions"
-  "$JQ_BIN" -e 'type == "array"' "$sessions" >/dev/null 2>&1 || {
-    if [ -f "$SNAPSHOT" ]; then set_status 'stale: opencode database query failed; showing last good snapshot'; else set_status 'unavailable: opencode database query failed'; fi
-    return 1
-  }
-  db_json "SELECT session_id, COUNT(*) AS n, MAX(time_updated) AS m FROM session_message GROUP BY session_id;" > "$parts" 2>/dev/null || printf '[]\n' > "$parts"
-  "$JQ_BIN" -e 'type == "array"' "$parts" >/dev/null 2>&1 || printf '[]\n' > "$parts"
-
-  # Same bulk cache validation as the full list: every cache arrives as its
-  # own file argument (ARG_MAX), records match on session id plus the two
-  # change signals, and only vanished sessions are pruned — metadata always
-  # covers the whole database, so pruning is safe under any scope or limit.
-  find "$EXTRACTIONS" -maxdepth 1 -type f -name '*.json' -print0 2>/dev/null \
-    | xargs -0 "$JQ_BIN" -c '. + {cachePath: input_filename}' 2>/dev/null \
-    | "$JQ_BIN" -s '.' > "$cache_records" || printf '[]\n' > "$cache_records"
-  "$JQ_BIN" -s --slurpfile sessions "$sessions" --slurpfile parts "$parts" --slurpfile caches "$cache_records" '
-    ($sessions[0]) as $all
-    | ($parts[0] | map({key:.session_id, value:.}) | from_entries) as $stats
-    | [$sessions[0][] | . + {partCount: ($stats[.id].n // 0), partMax: ($stats[.id].m // 0)}] as $meta
-    | ($meta | map({key:.id, value:.}) | from_entries) as $byId
-    | [$caches[0][]? | select(.cacheSchema == 3 and (.sessionId | type) == "string")
-       | select($byId[.sessionId] as $m | $m != null and .cacheUpdated == $m.time_updated and .cacheParts == $m.partCount and .cacheMax == $m.partMax)] as $cached
-    | ($cached | map({key: .sessionId, value:true}) | from_entries) as $cachedIds
-    | {cached: $cached,
-       stale: [$meta[] | select($cachedIds[.id] != true) | {id, directory, title, time_created, time_updated, archived, partCount, partMax}],
-       prune: [$caches[0][]? | select(if (.sessionId | type) != "string" then true else $byId[.sessionId] == null end) | .cachePath],
-       meta: $meta}
-  ' "$cache_records" > "$cache_state" || {
-    set_status 'stale: snapshot construction failed; showing last good snapshot'
-    return 1
-  }
-  "$JQ_BIN" -c '.cached[]? | del(.cachePath)' "$cache_state" > "$historical"
-  "$JQ_BIN" -c '.stale[]?' "$cache_state" > "$needs_extract"
-  while IFS= read -r cache; do [ -n "$cache" ] && rm -f "$cache"; done < <("$JQ_BIN" -r '.prune[]?' "$cache_state")
-
-  local stale_ids=() sid chunk j i
-  while IFS= read -r row; do
-    [ -n "$row" ] || continue
-    sid=$(printf '%s' "$row" | "$JQ_BIN" -r '.id')
-    valid_session_id "$sid" || continue
-    stale_ids+=("$sid")
-  done < "$needs_extract"
-
-  # Batch the transcript read: one SQL query per chunk of sessions and a single
-  # jq pass to assemble every record, instead of a query plus three jq processes
-  # per session. Text still travels through files, never argv. Any failure leaves
-  # every stale session uncached, so the next refresh retries them.
-  local extract_failed=0 parts_raw="$scratch/parts.jsonl" records="$scratch/records.jsonl"
-  : > "$parts_raw"
-  j=0
-  while [ "$j" -lt "${#stale_ids[@]}" ]; do
-    chunk=''
-    for ((i = j; i < j + 200 && i < ${#stale_ids[@]}; i++)); do
-      chunk="${chunk:+$chunk,}'${stale_ids[$i]}'"
-    done
-    if ! db_json "SELECT session_id, json_object('type', 'text', 'text', json_extract(data, '\$.text')) AS data, seq, -1 AS ordinal FROM session_message WHERE session_id IN ($chunk) AND type = 'user' AND json_type(data, '\$.text') = 'text'
-      UNION ALL SELECT m.session_id, c.value AS data, m.seq, CAST(c.key AS INTEGER) AS ordinal FROM session_message m, json_each(m.data, '\$.content') c WHERE m.session_id IN ($chunk) AND m.type = 'assistant' AND json_extract(c.value, '\$.type') = 'text' ORDER BY session_id, seq, ordinal;" 2>/dev/null \
-      | "$JQ_BIN" -c '.[]?' >> "$parts_raw"; then
-      extract_failed=1
-      break
-    fi
-    j=$((j + 200))
-  done
-
-  if [ "$extract_failed" = 0 ]; then
-    "$JQ_BIN" -cnr --arg extractions "$EXTRACTIONS" --slurpfile stale "$needs_extract" --slurpfile parts "$parts_raw" '
-      ($parts
-       | map({sid: .session_id,
-              text: ((.data | try fromjson catch null)
-                     | if type == "object" and .type == "text" and (.text | type) == "string" then .text else empty end)})
-       | group_by(.sid)
-       | map({key: .[0].sid, value: ([.[].text] | join(" "))})
-       | from_entries) as $bySid
-      | $stale[]
-      | select((.id | type) == "string" and (.id | test("^ses_[A-Za-z0-9]+$")))
-      | . as $s
-      | ($bySid[$s.id] // "") as $text
-      | (if ($s.title // "") == ""
-         then (($text | gsub("[\r\n]+"; " ") | if length > 70 then .[0:67] + "..." else . end) | select(length > 0) // "(untitled)")
-         else $s.title end) as $title
-      | {sessionId: $s.id,
-         cachePath: ($extractions + "/" + $s.id + ".json"),
-          record: {cacheSchema: 3, cacheSession: $s.id,
-                  cacheUpdated: ($s.time_updated // 0), cacheParts: ($s.partCount // 0), cacheMax: ($s.partMax // 0),
-                  sessionId: $s.id, transcriptPath: "", source: "opencode",
-                  cwd: ($s.directory // ""),
-                  title: ($title | gsub("[\r\n]+"; " ") | if length > 70 then .[0:67] + "..." else . end),
-                  updatedEpoch: ((($s.time_updated // 0) / 1000 | floor) | if . > 0 then . else ((($s.time_created // 0) / 1000) | floor) end),
-                  fulltextLower: (($title + " " + $text) | ascii_downcase)}}
-      | "\(.sessionId)\n\(.cachePath)\n\(.record | tojson)"' > "$records" || extract_failed=1
-  fi
-
-  if [ "$extract_failed" = 0 ]; then
-    while IFS= read -r sid && IFS= read -r cache_path && IFS= read -r record; do
-      [ -n "$sid" ] || continue
-      refresh_cache_tmp=$(mktemp "$EXTRACTIONS/$sid.json.XXXXXX")
-      printf '%s\n' "$record" > "$refresh_cache_tmp"
-      mv "$refresh_cache_tmp" "$cache_path"
-      refresh_cache_tmp=''
-      printf '%s\n' "$record" >> "$historical"
-    done < "$records"
-  fi
-
-  if ! "$JQ_BIN" -c --slurpfile hist "$historical" --argjson pins "$("${BASH_SOURCE[0]%/*}/sesh-pins.sh" read)" --arg scope "$SCOPE_CWD" --argjson limit "$LIMIT" --argjson archived "$INCLUDE_ARCHIVED" '
-    .meta as $meta
-    | ($hist | map({key: .sessionId, value: .}) | from_entries) as $histById
-    | [$meta[]
-       | select((.id | type) == "string" and (.id | test("^ses_[A-Za-z0-9]+$")))
-       # Child sessions (spawned subagents) surface only with --archived;
-       # metadata still sees them, so cache pruning stays safe.
-       | select($archived == 1 or (.archived == 0 and .parent == ""))
-       | select($scope == "" or .directory == $scope)
-       | . as $m | ($histById[$m.id] // {}) as $h
-       | {sessionId: $m.id, malformedRecords: 0, agentId: "", agentState: "",
-          liveState: "unknown", transcriptPath: "", source: "opencode",
-          archived: (if (($m.archived // 0) | tonumber) == 0 then 0 else 1 end),
-          cwd: (if ($h.cwd // "") != "" then $h.cwd else $m.directory end),
-          updatedEpoch: ($h.updatedEpoch // (($m.time_updated / 1000 | floor))),
-          title: (if ($h.title // "") != "" then $h.title else ($m.title // "(untitled)") end)}
-       | .searchText = ((.title | ascii_downcase) + " " + ($histById[.sessionId].fulltextLower // ""))]
-     | sort_by([(.cwd as $dir | $pins.directories | index($dir) != null), (.sessionId as $id | $pins.sessions | index($id) != null), .updatedEpoch]) | reverse
-    | (if $limit == 0 then . else .[:$limit] end)[]
-  ' "$cache_state" > "$out"; then
-    set_status 'stale: snapshot construction failed; showing last good snapshot'
-    return 1
-  fi
-  mv -f "$out" "$SNAPSHOT"
-  if [ "$extract_failed" = 1 ]; then
-    # Publish what we have, but say the index is incomplete and keep the
-    # failed sessions uncached so the next refresh retries them.
-    set_status 'stale: transcript extraction incomplete; refresh to retry' || true
-  else
-    set_status fresh || true
-  fi
+  # The incremental builder owns the cache manifest, the delta extraction and the
+  # persisted snapshot; this function owns locking, settings and the status file.
+  local status=''
+  status=$(SESH_JQ="$JQ_BIN" SESH_SQLITE="$SQLITE_BIN" bash "$SCRIPT_DIR/sesh-index.sh" refresh \
+    --db "$DB_PATH" --state "$STATE_DIR" --cache "$CACHE_DIR" \
+    --scope "$SCOPE_CWD" --limit "$LIMIT" --archived "$INCLUDE_ARCHIVED" 2>/dev/null) || true
+  case "$status" in
+    fresh|stale:*) set_status "$status" ;;
+    *) set_status 'stale: snapshot construction failed; showing last good snapshot'; return 1 ;;
+  esac
 }
+
+# Seed this picker with the last good snapshot for its variant so the list is
+# on screen immediately; the worker then validates it in the background.
+if [ "$SEED" = 1 ]; then
+  [ -n "$VARIANT" ] || { echo '--seed requires --variant KEY' >&2; exit 2; }
+  cached="$INDEX_DIR/snapshot.$VARIANT.jsonl"
+  if [ -f "$cached" ]; then
+    [ -d "$STATE_DIR" ] || mkdir -p "$STATE_DIR"
+    if [ -f "$SNAPSHOT" ] && [ "$SNAPSHOT" -ef "$cached" ]; then :; else
+      if ! ln -f "$cached" "$SNAPSHOT" 2>/dev/null; then
+        seed_tmp=$(mktemp "$STATE_DIR/.snap.XXXXXX") && cp -f "$cached" "$seed_tmp" && mv -f "$seed_tmp" "$SNAPSHOT"
+      fi
+    fi
+    atomic_text "$STATUS" 'checking'
+    : > "$STATE_DIR/seeded"
+  fi
+  exit 0
+fi
+
+# fzf poll: emit a reload only when the published snapshot actually changed, so
+# an idle picker neither re-renders nor re-parses anything.
+if [ "$POLL" = 1 ]; then
+  poll_key='none'
+  if [ -f "$SNAPSHOT" ]; then
+    poll_key=$(stat -c '%y' "$SNAPSHOT" 2>/dev/null || stat -f '%Fm' "$SNAPSHOT" 2>/dev/null || printf none)
+  fi
+  seen=$(cat "$STATE_DIR/poll-seen" 2>/dev/null || true)
+  if [ "$poll_key" != "$seen" ]; then
+    atomic_text "$STATE_DIR/poll-seen" "$poll_key"
+    selected=''
+    case "$SELECTED_ID" in ses_[A-Za-z0-9]*) selected=" --selected-id $(printf '%q' "$SELECTED_ID")" ;; esac
+    printf 'reload-sync(exec %q render --state-dir %q --query "$FZF_QUERY"%s)\n' "$SCRIPT_DIR/sesh-refresh-worker.sh" "$STATE_DIR" "$selected"
+  fi
+  exit 0
+fi
 
 if [ "$HEADER" = 1 ]; then header; exit 0; fi
 if [ "$REFRESH" = 1 ] || [ "$TOGGLE_SCOPE" = 1 ]; then refresh; fi

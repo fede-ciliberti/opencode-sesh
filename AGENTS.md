@@ -74,17 +74,29 @@ the same store read-only through `bun:sqlite`. OpenCode discovers the tool from 
 global config directory's `plugins/`. Keep its SQL column names in sync with
 the schema below. Keystrokes never touch the database:
 
-- `--refresh` (expensive): bulk-reads session metadata and per-session text
-  parts, validates the persistent extraction cache
-  (`$SESH_CACHE_DIR/extractions/<ses_*.json>`) against `time_updated`,
-  message count and the latest message timestamp, re-extracts only changed sessions,
-  prunes vanished ones, and atomically publishes `STATE_DIR/snapshot.jsonl`.
-  Extraction reads user `data.text` and assistant `data.content` text entries,
-  ordered by message `seq`, through files, never argv (no ARG_MAX limit); if
-  any session fails, the published status is `stale` and that session stays
-  uncached so the next refresh retries, otherwise `status = fresh`. Scope
-  (`--cwd`/toggle) and `--limit` apply at assembly, so metadata always covers
-  the whole DB and pruning is always safe.
+- `--refresh` (incremental): reads session metadata and per-session text parts,
+  then validates the persistent extraction cache
+  (`$SESH_CACHE_DIR/extractions/<ses_*.json>`) against a manifest
+  (`$SESH_CACHE_DIR/index/manifest.jsonl`) that records the `time_updated` /
+  message-count / latest-timestamp triple each file was built from, re-extracts
+  only changed sessions, and prunes vanished ones (a cache file newer than the
+  manifest is re-extracted too, so a corrupt record never survives a refresh).
+  The assembled snapshot is persisted per variant
+  (`$SESH_CACHE_DIR/index/snapshot.<key>.jsonl`, key = scope/limit/archived) with
+  a witness (DB size/mtime, max `time_updated`, session count): when the witness
+  matches, the refresh publishes the persisted snapshot and returns; when a few
+  sessions changed, it patches those rows instead of rebuilding. Metadata always
+  covers the whole DB, so pruning is always safe. Extraction reads user
+  `data.text` and assistant `data.content` text entries, ordered by message
+  `seq`, through files, never argv (no ARG_MAX limit); if any session fails, the
+  status is `stale` and that session stays uncached so the next refresh retries,
+  otherwise `status = fresh`.
+- launch: before fzf starts, `sesh-list.sh --seed` hardlinks the persisted
+  snapshot for the variant into the state dir and marks the status `checking`, so
+  the first render shows the last good list immediately; the worker validates it
+  in the background and publishes `fresh` (a seeded dispatch waits at most 10 s,
+  a cold one 60 s). `--limit N` and `--archived` variants are not persisted
+  (the first slices after sorting; the second changes the universe).
 - render (cheap, pure `jq`): reads the snapshot only. Filters on `searchText`
   (title + `fulltextLower`, both lowercased at extraction), groups by `cwd`,
   sorts groups/items by pins and recency, with current-project and title-match
@@ -115,8 +127,11 @@ rendered column; `trackingId` is fzf's `--id-nth`. Headers/notices carry an
 empty `sessionId` and are a selection no-op — keep that guard.
 
 One worker (`sesh-refresh-worker.sh`, per picker, TERMed on exit) serializes
-scans; fzf's `start`/`every(...)`/`change` bindings render only. Selection requests
-a fresh poll (`request`/`wait`) before dispatch — skipped for `--print`,
+scans: it serves `request`s and revalidates only when the database file changed,
+at most once every 10 s (never on a fixed timer). fzf's `every(3)` poll runs
+`sesh-list.sh --poll`, which emits `reload-sync` only when the published snapshot
+mtime changed, so an idle picker neither re-renders nor re-parses. Selection
+requests a fresh poll (`request`/`wait`) before dispatch — skipped for `--print`,
 which is a pure snapshot lookup — and prints a progress line to stderr while it
 waits, because fzf has already exited and the terminal is idle. opencode has no
 live-agent API, so `liveState` is always `unknown` and rows render gray unless

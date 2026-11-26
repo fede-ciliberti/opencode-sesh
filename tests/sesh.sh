@@ -665,6 +665,93 @@ cmp "$SESH_PINS_FILE" "$fixture/pins-before-lock.json"
 rm "$SESH_PINS_FILE.lock/pid" "$rank_state/refresh.lock/pid"
 rmdir "$SESH_PINS_FILE.lock" "$rank_state/refresh.lock"
 
+# 33. The persisted snapshot is restored before the first scan and validated
+# incrementally: a warm launch renders it, a no-op refresh rewrites nothing, a
+# changed session patches one row, and a deleted session is pruned.
+persist_db="$fixture/persist.db"
+persist_cache="$fixture/persist-cache"
+sqlite3 "$persist_db" < "$PACKAGE_DIR/tests/fixture-v2.sql"
+SESH_DB="$persist_db" add_session 'ses_persist1' "$one" 'Persist one' 1700000000000 1700000100000
+SESH_DB="$persist_db" add_part 'ses_persist1' 'msg_p1' 'user' 'text' 'first persist body' 1700000100000
+SESH_DB="$persist_db" add_session 'ses_persist2' "$two" 'Persist two' 1700000200000 1700000300000
+SESH_DB="$persist_db" add_part 'ses_persist2' 'msg_p2' 'user' 'text' 'second persist body' 1700000300000
+persist_state="$fixture/persist-state"
+SESH_DB="$persist_db" SESH_CACHE_DIR="$persist_cache" "$list" --refresh --state-dir "$persist_state" >/dev/null
+persist_key=$(printf '%s|%s|%s' "" "0" "0" | cksum | awk '{print $1}')
+[ -s "$persist_cache/index/manifest.jsonl" ] || { echo 'manifest not published' >&2; exit 1; }
+persist_snapshot="$persist_cache/index/snapshot.$persist_key.jsonl"
+[ -s "$persist_snapshot" ] || { echo 'snapshot not persisted' >&2; exit 1; }
+
+seed_state="$fixture/persist-seed"
+SESH_CACHE_DIR="$persist_cache" "$list" --seed --state-dir "$seed_state" --variant "$persist_key"
+[ "$(cat "$seed_state/status")" = checking ] || { echo 'seed did not mark the snapshot as checking' >&2; exit 1; }
+cmp "$persist_snapshot" "$seed_state/snapshot.jsonl" || { echo 'seed did not restore the snapshot' >&2; exit 1; }
+
+persist_before=$(stat -c '%Y' "$persist_snapshot" 2>/dev/null || stat -f '%m' "$persist_snapshot")
+row2_before=$("$SESH_JQ" -c 'select(.sessionId == "ses_persist2")' "$persist_snapshot")
+cache2_before=$(stat -c '%Y' "$persist_cache/extractions/ses_persist2.json" 2>/dev/null || stat -f '%m' "$persist_cache/extractions/ses_persist2.json")
+sleep 1
+SESH_DB="$persist_db" SESH_CACHE_DIR="$persist_cache" "$list" --refresh --state-dir "$persist_state" >/dev/null
+[ "$(stat -c '%Y' "$persist_snapshot" 2>/dev/null || stat -f '%m' "$persist_snapshot")" = "$persist_before" ] \
+  || { echo 'no-op refresh rewrote the persisted snapshot' >&2; exit 1; }
+
+SESH_DB="$persist_db" sqlite3 "$persist_db" "UPDATE session_v2 SET time_updated = 1700000400000 WHERE id = 'ses_persist1';"
+SESH_DB="$persist_db" add_part 'ses_persist1' 'msg_p3' 'user' 'text' 'delta penguin text' 1700000400000
+SESH_DB="$persist_db" SESH_CACHE_DIR="$persist_cache" "$list" --refresh --state-dir "$persist_state" >/dev/null
+"$SESH_JQ" -e 'select(.sessionId == "ses_persist1") | .searchText | contains("delta penguin text")' "$persist_state/snapshot.jsonl" >/dev/null \
+  || { echo 'delta was not patched into the snapshot' >&2; exit 1; }
+[ "$("$SESH_JQ" -c 'select(.sessionId == "ses_persist2")' "$persist_state/snapshot.jsonl")" = "$row2_before" ] \
+  || { echo 'unchanged row changed after a delta refresh' >&2; exit 1; }
+[ "$(stat -c '%Y' "$persist_cache/extractions/ses_persist2.json" 2>/dev/null || stat -f '%m' "$persist_cache/extractions/ses_persist2.json")" = "$cache2_before" ] \
+  || { echo 'unchanged cache was rewritten after a delta refresh' >&2; exit 1; }
+"$SESH_JQ" -e 'select(.id == "ses_persist1") | .updated == 1700000400000' "$persist_cache/index/manifest.jsonl" >/dev/null \
+  || { echo 'manifest triple was not updated' >&2; exit 1; }
+
+SESH_DB="$persist_db" sqlite3 "$persist_db" "DELETE FROM session_v2 WHERE id = 'ses_persist2';"
+SESH_DB="$persist_db" SESH_CACHE_DIR="$persist_cache" "$list" --refresh --state-dir "$persist_state" >/dev/null
+"$SESH_JQ" -se 'any(.sessionId == "ses_persist2")' "$persist_state/snapshot.jsonl" >/dev/null 2>&1 \
+  && { echo 'deleted session survived the snapshot' >&2; exit 1; }
+[ ! -e "$persist_cache/extractions/ses_persist2.json" ] || { echo 'deleted session cache survived' >&2; exit 1; }
+"$SESH_JQ" -se 'any(.id == "ses_persist2")' "$persist_cache/index/manifest.jsonl" >/dev/null 2>&1 \
+  && { echo 'deleted session survived the manifest' >&2; exit 1; }
+
+# 34. The worker refreshes on demand, not on a timer: an idle picker publishes
+# once and then stays put; a request publishes again.
+idle_state="$fixture/idle-state"
+SESH_DB="$persist_db" SESH_CACHE_DIR="$persist_cache" "$worker" init --state-dir "$idle_state" --scope '' --limit 0
+SESH_DB="$persist_db" SESH_CACHE_DIR="$persist_cache" "$worker" worker --state-dir "$idle_state" &
+idle_worker=$!
+idle_ok=0
+for _ in 1 2 3 4 5; do
+  sleep 1
+  [ -f "$idle_state/snapshot.jsonl" ] && { idle_ok=1; break; }
+done
+[ "$idle_ok" = 1 ] || { kill -TERM "$idle_worker" 2>/dev/null; echo 'worker did not publish on start' >&2; exit 1; }
+idle_complete=$(cat "$idle_state/worker-complete")
+sleep 4
+[ "$(cat "$idle_state/worker-complete")" = "$idle_complete" ] \
+  || { kill -TERM "$idle_worker" 2>/dev/null; echo 'idle worker kept rescanning' >&2; exit 1; }
+request_number=$("$worker" request --state-dir "$idle_state")
+requested=0
+for _ in 1 2 3 4 5; do
+  sleep 1
+  [ "$(cat "$idle_state/worker-complete" 2>/dev/null || printf 0)" -ge "$request_number" ] && { requested=1; break; }
+done
+kill -TERM "$idle_worker" 2>/dev/null || true
+wait "$idle_worker" 2>/dev/null || true
+[ "$requested" = 1 ] || { echo 'worker ignored an explicit request' >&2; exit 1; }
+
+# 35. The fzf poll reloads only when the published snapshot changed, and keeps
+# the selected row identity so a vanished selection can be explained.
+poll_out=$("$list" --poll --state-dir "$seed_state" --selected-id=)
+case "$poll_out" in reload-sync\(*) ;; *) echo 'poll did not reload on first call' >&2; exit 1;; esac
+poll_out=$("$list" --poll --state-dir "$seed_state" --selected-id=)
+[ -z "$poll_out" ] || { echo 'poll reloaded without a snapshot change' >&2; exit 1; }
+sleep 1
+touch "$seed_state/snapshot.jsonl"
+poll_out=$("$list" --poll --state-dir "$seed_state" --selected-id=ses_persist1)
+case "$poll_out" in *"$seed_state"*"--selected-id"*) ;; *) echo 'poll did not carry the selected id' >&2; exit 1;; esac
+
 # Agent tool contract checks (global store, filter-before-limit) need Node.
 if command -v node >/dev/null 2>&1; then
   node "$PACKAGE_DIR/tests/agent-tool.mjs"
