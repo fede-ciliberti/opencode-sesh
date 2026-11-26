@@ -61,6 +61,13 @@ its own space instead of consuming the whole column.
 - `@opencode/*` to 2.2.7, refreshing the dialog-layer verification notes.
 - `@babel/*`, `babel-preset-solid` and the `@opentui/*` group.
 
+## [2.4.2] - 2026-11-23
+
+### Fixed
+
+- **deps:** Require OpenCode 2.4.0 for OpenTUI 0.9 (#66)
+- **deps:** Support OpenTUI 0.9 (#65)
+
 ## [2.4.1] - 2026-11-08
 
 ### Fixed
@@ -704,6 +711,7 @@ its own space instead of consuming the whole column.
   CI.
 
 [2.5.0]: https://github.com/fede-ciliberti/opencode-sesh/compare/v2.4.1...v2.5.0
+[2.4.2]: https://github.com/ozandogrultan/opencode-sesh/compare/v2.4.1...v2.4.2
 [2.4.1]: https://github.com/ozandogrultan/opencode-sesh/compare/v2.4.0...v2.4.1
 [2.4.0]: https://github.com/ozandogrultan/opencode-sesh/compare/v2.3.8...v2.4.0
 [2.3.8]: https://github.com/ozandogrultan/opencode-sesh/compare/v2.3.7...v2.3.8
