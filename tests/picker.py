@@ -230,6 +230,15 @@ exec {shlex.quote(FZF)} "$@"
         )
         self.assertIn("--query=auth ", self.contents("invocations").splitlines()[1])
 
+    def test_returning_to_the_picker_renders_the_list_again(self):
+        self.start("--query", "auth")
+        loads_before = len(self.contents("loads").splitlines())
+        self.key(b"\r")
+        self.until(lambda: len(self.contents("invocations").splitlines()) == 2)
+        # The reopened fzf is a new process: its first frame must reload the list
+        # even when the snapshot did not change while the session was open.
+        self.until(lambda: len(self.contents("loads").splitlines()) > loads_before)
+
     def test_space_enters_query_instead_of_opening_preview(self):
         self.start("--query", "auth")
         self.key(b" ")

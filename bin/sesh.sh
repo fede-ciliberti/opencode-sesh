@@ -151,6 +151,9 @@ poll_cmd="$q_list --poll --state-dir $q_state --selected-id={6}"
 query="$picker_query"
 while :; do
   header_line=$("$SCRIPT_DIR/sesh-list.sh" --header --state-dir "$state_dir" 2>/dev/null || true)
+  # The poll dedupes on this marker, but every loop iteration is a new fzf: drop
+  # it so the reopened picker always renders its first frame.
+  rm -f "$state_dir/poll-seen"
   selection=''
   set +e
   selection=$(FZF_DEFAULT_COMMAND='printf ""' FZF_DEFAULT_OPTS='' FZF_DEFAULT_OPTS_FILE='' "$SESH_FZF" --print-query --expect=ctrl-f --query="$query" --ansi --delimiter=$'\t' --with-nth=4 --track --id-nth=6 --disabled --layout=reverse --info=hidden --prompt='❯ ' \
